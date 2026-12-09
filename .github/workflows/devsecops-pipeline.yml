@@ -11,7 +11,7 @@ permissions:
   security-events: write # Required to upload SARIF reports to GitHub Security tab
 
 env:
-  AWS_REGION: ap-southeast-1
+  AWS_REGION: ap-southeast-2
   ECR_REPOSITORY: devsecops-fastapi
   ECS_CLUSTER: devsecops-fastapi-cluster
   ECS_SERVICE: devsecops-fastapi-service
