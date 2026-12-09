@@ -1,0 +1,124 @@
+name: Shift-Left DevSecOps Pipeline (AWS)
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+  security-events: write # Required to upload SARIF reports to GitHub Security tab
+
+env:
+  AWS_REGION: ap-southeast-1
+  ECR_REPOSITORY: devsecops-fastapi
+  ECS_CLUSTER: devsecops-fastapi-cluster
+  ECS_SERVICE: devsecops-fastapi-service
+  ECS_TASK_FAMILY: devsecops-fastapi
+
+jobs:
+  # =====================================================================
+  # GATE 1, 2 & 3: FAST PARALLEL SHIFT-LEFT CHECKS (RUN ON EVERY PR)
+  # =====================================================================
+  secret-scan:
+    name: "Gate 1: Secret Scanning (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Run Gitleaks Secret Scanner
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast-and-unit-tests:
+    name: "Gate 2: Python SAST (Bandit) & Unit Tests"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Dependencies & Security Linter
+        run: |
+          pip install -r app/requirements.txt
+          pip install bandit
+      - name: Run Pytest Unit Tests
+        run: pytest app/test_main.py
+      - name: Run Bandit SAST (Fail on Medium/High Severity)
+        run: bandit -r app/ -x app/test_main.py -ll
+
+  iac-security-scan:
+    name: "Gate 3: Terraform IaC Misconfiguration Scan (Trivy)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Scan Terraform Files for Cloud Misconfigurations
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: "config"
+          scan-ref: "./terraform"
+          severity: "HIGH,CRITICAL"
+          exit-code: "1"
+
+  # =====================================================================
+  # GATE 4 & 5: BUILD, SCAN CONTAINER CVEs, PUSH TO ECR & DEPLOY TO ECS
+  # =====================================================================
+  build-scan-deploy:
+    name: "Gate 4 & 5: Container CVE Scan (Trivy) & AWS ECS Deploy"
+    needs: [secret-scan, sast-and-unit-tests, iac-security-scan]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Hardened Docker Image Locally (Before Pushing!)
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          SHORT_SHA=$(echo ${{ github.sha }} | cut -c1-7)
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${SHORT_SHA}"
+          docker build -t "${IMAGE_URI}" ./app
+          echo "image_uri=${IMAGE_URI}" >> $GITHUB_OUTPUT
+
+      - name: Gate 4 - Trivy Container Vulnerability Scan (Block Fixable HIGH/CRITICAL CVEs)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: "${{ steps.build-image.outputs.image_uri }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "HIGH,CRITICAL"
+
+      - name: Push Verified Image to Amazon ECR (Main Branch Only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: docker push "${{ steps.build-image.outputs.image_uri }}"
+
+      - name: Gate 5 - Register Updated ECS Task Definition & Deploy to Fargate
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          # Download current Task Definition from AWS
+          aws ecs describe-task-definition --task-definition ${{ env.ECS_TASK_FAMILY }} --query taskDefinition > task-def.json
+
+          # Update ONLY the container image URI to our verified Git SHA image
+          jq --arg IMG "${{ steps.build-image.outputs.image_uri }}" \
+            'del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy) | .containerDefinitions[0].image = $IMG' \
+            task-def.json > new-task-def.json
+
+          # Register new revision and roll out to ECS Fargate
+          NEW_TASK_ARN=$(aws ecs register-task-definition --cli-input-json file://new-task-def.json --query 'taskDefinition.taskDefinitionArn' --output text)
+          aws ecs update-service --cluster ${{ env.ECS_CLUSTER }} --service ${{ env.ECS_SERVICE }} --task-definition "$NEW_TASK_ARN" --force-new-deployment
